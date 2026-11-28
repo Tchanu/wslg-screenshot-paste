@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# bmp2png-watch.sh: make Windows screenshots pasteable in X11 apps under WSLg
+# (e.g. the Claude desktop app, which runs with --ozone-platform=x11).
+#
+# WSLg hands Windows clipboard images to Linux only on the Wayland side, and
+# only as image/bmp; its Wayland<->X11 bridge carries text only, so X11 apps
+# never see the image. This polls the Wayland clipboard and, when a new
+# image/bmp appears, converts it and offers it on the X11 clipboard as
+# image/png. WSLg does not sync image-only X11 content back, so there is no
+# Windows round-trip to fight.
+#
+# WSLg has no data-control protocol (`wl-paste --watch` fails), hence polling.
+#
+# Lifecycle: started by a Claude Code SessionStart hook. A lock file keeps it
+# to one instance; it exits on its own once no claude-desktop process is left
+# (set WATCH_PROC= to run unconditionally).
+#
+# Env: POLL (s, default 0.5), LOG (default ~/.cache/bmp2png.log),
+#      WATCH_PROC (default claude-desktop)
+
+set -u
+POLL="${POLL:-0.5}"
+LOG="${LOG:-$HOME/.cache/bmp2png.log}"
+WATCH_PROC="${WATCH_PROC-claude-desktop}"
+LOCK="${XDG_RUNTIME_DIR:-/tmp}/bmp2png-watch.lock"
+export DISPLAY="${DISPLAY:-:0}" WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}"
+
+mkdir -p "$(dirname "$LOG")"
+exec 9>"$LOCK"
+flock -n 9 || exit 0   # another instance is already running
+
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+# keep the log small: restart it once it passes 256 KB
+[[ -f "$LOG" && $(stat -c %s "$LOG") -gt 262144 ]] && : >"$LOG"
+
+log() { echo "[$(date '+%F %T.%3N')] $*" >>"$LOG"; }
+
+for c in wl-paste xclip convert sha256sum; do
+  command -v "$c" >/dev/null || { log "missing: $c (sudo apt install wl-clipboard xclip imagemagick)"; exit 1; }
+done
+
+last_hash=""
+prev_types=""
+tick=0
+
+log "start pid=$$ (poll=${POLL}s, exits with: ${WATCH_PROC:-never})"
+while :; do
+  # every ~5 s: stop once the app is gone
+  if [[ -n "$WATCH_PROC" ]] && (( tick++ % 10 == 0 )) && ! pgrep -x "$WATCH_PROC" >/dev/null; then
+    log "$WATCH_PROC not running; exiting"
+    exit 0
+  fi
+
+  types="$(wl-paste --list-types 2>/dev/null | tr '\n' ' ')"
+  if [[ "$types" != "$prev_types" ]]; then
+    log "wayland types: ${types:-<empty>}"
+    prev_types="$types"
+  fi
+
+  if [[ " $types " == *" image/bmp "* ]] \
+     && wl-paste --type image/bmp >"$WORK/in.bmp" 2>/dev/null && [[ -s "$WORK/in.bmp" ]]; then
+    hash="$(sha256sum <"$WORK/in.bmp" | cut -c1-16)"
+    if [[ "$hash" != "$last_hash" ]]; then
+      t0=$(date +%s%3N)
+      if convert "bmp:$WORK/in.bmp" "png:$WORK/out.png" 2>>"$LOG"; then
+        xclip -selection clipboard -t image/png -i "$WORK/out.png"
+        log "new image $hash: $(stat -c %s "$WORK/in.bmp") B bmp -> $(stat -c %s "$WORK/out.png") B png on X11 in $(( $(date +%s%3N) - t0 )) ms"
+      else
+        log "convert failed for $hash"
+      fi
+      last_hash="$hash"
+    fi
+  else
+    last_hash=""   # clipboard moved on; the same image copied again later is new
+  fi
+  sleep "$POLL"
+done
