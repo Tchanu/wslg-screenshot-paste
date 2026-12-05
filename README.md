@@ -13,10 +13,14 @@ WSLg puts Windows clipboard images on the Wayland clipboard only, and only as
 Its Wayland-to-X11 bridge carries text only, so XWayland apps (most Electron
 apps) never see the image.
 
-`bmp2png-watch` checks the Wayland clipboard twice a second. When a new BMP
-appears, it converts it to PNG and offers it on the X11 clipboard. WSLg doesn't
-sync that back to Windows, so nothing loops, and the Windows clipboard keeps
-the original image.
+`bmp2png-watch` notices each Windows copy and, when it holds a BMP, converts it
+to PNG and offers it on the X11 clipboard. WSLg doesn't sync that back to
+Windows, so nothing loops, and the Windows clipboard keeps the original image.
+
+Under WSLg, every `wl-paste` call briefly grabs keyboard focus, which closes
+open menus and resets text selections. So the watcher polls only the X11
+clipboard's timestamp, which doesn't need focus, and reads the Wayland
+clipboard once per Windows copy.
 
 ## Install
 

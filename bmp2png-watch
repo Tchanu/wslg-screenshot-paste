@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
-# bmp2png-watch.sh: make Windows screenshots pasteable in X11 apps under WSLg
+# bmp2png-watch: make Windows screenshots pasteable in X11 apps under WSLg
 # (e.g. the Claude desktop app, which runs with --ozone-platform=x11).
 #
 # WSLg hands Windows clipboard images to Linux only on the Wayland side, and
 # only as image/bmp; its Wayland<->X11 bridge carries text only, so X11 apps
-# never see the image. This polls the Wayland clipboard and, when a new
-# image/bmp appears, converts it and offers it on the X11 clipboard as
-# image/png. WSLg does not sync image-only X11 content back, so there is no
-# Windows round-trip to fight.
+# never see the image. When a new image/bmp appears, this converts it and
+# offers it on the X11 clipboard as image/png. WSLg does not sync image-only
+# X11 content back, so there is no Windows round-trip to fight.
 #
-# WSLg has no data-control protocol (`wl-paste --watch` fails), hence polling.
+# Detecting changes without stealing focus: WSLg's compositor lacks the
+# data-control protocol, so every wl-paste call briefly grabs keyboard focus
+# (closing open menus, resetting text selections). We therefore poll only the
+# X11 clipboard's TIMESTAMP, which is focus-free and changes whenever WSLg
+# takes over the X11 clipboard for a new Windows copy, and call wl-paste once
+# per such change.
 #
 # Lifecycle: started by a Claude Code SessionStart hook. A lock file keeps it
 # to one instance; it exits on its own once no claude-desktop process is left
@@ -37,12 +41,13 @@ trap 'rm -rf "$WORK"' EXIT
 
 log() { echo "[$(date '+%F %T.%3N')] $*" >>"$LOG"; }
 
-for c in wl-paste xclip convert sha256sum; do
+for c in wl-paste xclip convert; do
   command -v "$c" >/dev/null || { log "missing: $c (sudo apt install wl-clipboard xclip imagemagick)"; exit 1; }
 done
 
-last_hash=""
-prev_types=""
+x11() { xclip -selection clipboard -o -t "$1" 2>/dev/null; }
+
+prev_ts="unset"
 tick=0
 
 log "start pid=$$ (poll=${POLL}s, exits with: ${WATCH_PROC:-never})"
@@ -53,27 +58,27 @@ while :; do
     exit 0
   fi
 
-  types="$(wl-paste --list-types 2>/dev/null | tr '\n' ' ')"
-  if [[ "$types" != "$prev_types" ]]; then
-    log "wayland types: ${types:-<empty>}"
-    prev_types="$types"
-  fi
-
-  if [[ " $types " == *" image/bmp "* ]] \
-     && wl-paste --type image/bmp >"$WORK/in.bmp" 2>/dev/null && [[ -s "$WORK/in.bmp" ]]; then
-    hash="$(sha256sum <"$WORK/in.bmp" | cut -c1-16)"
-    if [[ "$hash" != "$last_hash" ]]; then
-      t0=$(date +%s%3N)
-      if convert "bmp:$WORK/in.bmp" "png:$WORK/out.png" 2>>"$LOG"; then
-        xclip -selection clipboard -t image/png -i "$WORK/out.png"
-        log "new image $hash: $(stat -c %s "$WORK/in.bmp") B bmp -> $(stat -c %s "$WORK/out.png") B png on X11 in $(( $(date +%s%3N) - t0 )) ms"
+  ts="$(x11 TIMESTAMP)"
+  if [[ "$ts" != "$prev_ts" ]]; then
+    prev_ts="$ts"
+    targets=" $(x11 TARGETS | tr '\n' ' ')"
+    # Skip X11 copies made by Linux apps and our own PNG; only a clipboard
+    # owned by WSLg (a Windows copy) can hold an image we haven't seen.
+    if [[ "$targets" != *" image/"* && "$targets" != *" chromium/"* ]]; then
+      types=" $(wl-paste --list-types 2>/dev/null | tr '\n' ' ')"   # the one focus grab per copy
+      if [[ "$types" == *" image/bmp "* ]] \
+         && wl-paste --type image/bmp >"$WORK/in.bmp" 2>/dev/null && [[ -s "$WORK/in.bmp" ]]; then
+        t0=$(date +%s%3N)
+        if convert "bmp:$WORK/in.bmp" "png:$WORK/out.png" 2>>"$LOG"; then
+          xclip -selection clipboard -t image/png -i "$WORK/out.png"
+          log "new image: $(stat -c %s "$WORK/in.bmp") B bmp -> $(stat -c %s "$WORK/out.png") B png on X11 in $(( $(date +%s%3N) - t0 )) ms"
+        else
+          log "convert failed"
+        fi
       else
-        log "convert failed for $hash"
+        log "windows copy without image (wayland:${types})"
       fi
-      last_hash="$hash"
     fi
-  else
-    last_hash=""   # clipboard moved on; the same image copied again later is new
   fi
   sleep "$POLL"
 done
