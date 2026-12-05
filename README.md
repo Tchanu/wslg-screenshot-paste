@@ -25,7 +25,7 @@ sudo apt install -y wl-clipboard xclip imagemagick
 install -m 0755 bmp2png-watch ~/.local/bin/bmp2png-watch
 ```
 
-To start it with the Claude desktop app, merge this hook into
+To run it while you use the Claude desktop app, merge this hook into
 `~/.claude/settings.json`:
 
 ```json
@@ -42,7 +42,10 @@ To start it with the Claude desktop app, merge this hook into
 }
 ```
 
-Only one copy runs at a time, and it exits within about 5 s of the app closing.
+The hook runs when a session starts, which the app does when you send your
+first message, not when it opens. So after opening the app, send a message
+before pasting a screenshot. Only one copy runs at a time, and it exits within
+about 5 s of the app closing.
 For other apps, run `WATCH_PROC= bmp2png-watch &` to keep it running
 regardless of which apps are open.
 
